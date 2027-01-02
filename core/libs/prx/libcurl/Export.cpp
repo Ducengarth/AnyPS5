@@ -1051,13 +1051,26 @@ bool NamesFile(CURLoption option) {
     }
 }
 
+bool ReadsArchive(CURLoption option) {
+    switch (option) {
+    case CURLOPT_CAINFO:
+    case CURLOPT_CAPATH:
+    case CURLOPT_CRLFILE:
+    case CURLOPT_SSLCERT:
+    case CURLOPT_SSLKEY:
+        return true;
+    default:
+        return false;
+    }
+}
+
 std::string HostFileName(CURLoption option, const char* name) {
     const std::string_view text(name);
     if (text.empty()) return {};
     if (text == "-" && (option == CURLOPT_COOKIEFILE || option == CURLOPT_COOKIEJAR)) return std::string(text);
     if ((option == CURLOPT_PINNEDPUBLICKEY || option == CURLOPT_PROXY_PINNEDPUBLICKEY) && text.starts_with("sha256//")) return std::string(text);
     std::filesystem::path host;
-    return ResolvePathError_nid_no_patch(name, host) == 0 ? host.string() : std::string{};
+    return ResolvePathError_nid_no_patch(name, host, false, ReadsArchive(option)) == 0 ? host.string() : std::string{};
 }
 
 CURLcode SetArchivedPart(curl_mimepart* part, const std::filesystem::path& path) {

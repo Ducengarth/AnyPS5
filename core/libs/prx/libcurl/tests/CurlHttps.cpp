@@ -4,6 +4,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "tests/AppArchiveFixture.hpp"
 #include "tests/SslCertificateFixture.hpp"
 #include <mbedtls/base64.h>
 #include <mbedtls/ctr_drbg.h>
@@ -21,6 +22,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <source_location>
 #include <string>
 #include <thread>
@@ -39,6 +43,14 @@ extern "C" int CurlTlsSeed_nid_no_patch(mbedtls_ctr_drbg_context* random, int (*
 namespace {
 
 constexpr std::uint32_t TimeoutMilliseconds = 5000;
+
+constexpr char RevocationPem[] =
+    "-----BEGIN X509 CRL-----\n"
+    "MIG9MGUCAQEwCgYIKoZIzj0EAwIwJDEiMCAGA1UEAwwZQW55UFM1IGZpeHR1cmUg\n"
+    "cmV2b2NhdGlvbhcNMjcwMTAyMTYzODUxWhgPMjEyNjEyMDkxNjM4NTFaoA4wDDAK\n"
+    "BgNVHRQEAwIBATAKBggqhkjOPQQDAgNIADBFAiBFCASukNLwI2sG5Mc4hxB81qPO\n"
+    "47kwLsRTbVc5SMwlcgIhAKX6Ft/IINdqTHRv08XAV/JzNy1WqfnLdnzzR8KIMIgm\n"
+    "-----END X509 CRL-----\n";
 
 void Require(bool value, std::source_location location = std::source_location::current()) {
     if (value) return;
@@ -522,9 +534,78 @@ void TestShutdown(const GuestFiles& files) {
     }
 }
 
+void WriteArchivedCredentials(const std::filesystem::path& root) {
+    const auto bytes = [](std::string_view text) { return std::vector<char>(text.begin(), text.end()); };
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {
+        {"tls/root.pem", bytes(RootPem)},
+        {"tls/stranger.pem", bytes(ClientPem)},
+        {"tls/client.pem", bytes(ClientPem)},
+        {"tls/client.key", bytes(ClientKey)},
+        {"tls/revoked.pem", bytes(RevocationPem)},
+        {"tls/damaged.pem", bytes("-----BEGIN X509 CRL-----\n")},
+        {"roots/nested/stranger.pem", bytes(ClientPem)},
+        {"roots/root.pem", bytes(RootPem)},
+        {"merged/root.pem", bytes(RootPem)},
+        {"shadowed/root.pem", bytes(RootPem)}});
+    for (const char* directory : {"merged", "shadowed"}) {
+        std::filesystem::create_directory(root / "app0" / directory);
+        std::ofstream(root / "app0" / directory / (directory == std::string_view("merged") ? "stranger.pem" : "ROOT.pem"), std::ios::binary) << ClientPem;
+    }
+}
+
+void TestArchivedCredentials() {
+    const auto reported = NotImplementedCalls_nid_no_patch();
+    struct Case {
+        CURLoption option;
+        const char* name;
+        CURLcode expected;
+    };
+    for (const auto& [option, name, expected] : {
+             Case{CURLOPT_CAINFO, "/app0/tls/root.pem", CURLE_OK},
+             Case{CURLOPT_CAINFO, "/app0/TLS/Root.pem", CURLE_OK},
+             Case{CURLOPT_CAINFO, "/app0/tls/stranger.pem", CURLE_PEER_FAILED_VERIFICATION},
+             Case{CURLOPT_CAINFO, "/app0/tls", CURLE_SSL_CACERT_BADFILE},
+             Case{CURLOPT_CAINFO, "/app0/tls/missing.pem", CURLE_SSL_CACERT_BADFILE},
+             Case{CURLOPT_CAPATH, "/app0/roots", CURLE_OK},
+             Case{CURLOPT_CAPATH, "/app0/merged", CURLE_OK},
+             Case{CURLOPT_CAPATH, "/app0/shadowed", CURLE_PEER_FAILED_VERIFICATION},
+             Case{CURLOPT_CAPATH, "/app0/tls/root.pem", CURLE_SSL_CACERT_BADFILE}}) {
+        Server server;
+        Client client(server);
+        client.Set(CURLOPT_CAINFO, nullptr);
+        client.Set(option, name);
+        RequireResult(client.Perform(), expected);
+        Require(client.body == (expected == CURLE_OK ? "secure" : ""));
+    }
+    {
+        Server server({.requireClientCertificate = true});
+        {
+            Client client(server);
+            client.Set(CURLOPT_CAINFO, "/app0/tls/root.pem");
+            client.Set(CURLOPT_SSLCERT, "/app0/tls/client.pem");
+            client.Set(CURLOPT_SSLKEY, "/app0/tls/client.key");
+            client.Set(CURLOPT_CRLFILE, "/app0/tls/revoked.pem");
+            RequireResult(client.Perform(), CURLE_OK);
+        }
+        server.Finish();
+        Require(server.clientName.find("CN=AnyPS5 fixture client") != std::string::npos);
+    }
+    {
+        Server server;
+        Client client(server);
+        client.Set(CURLOPT_CAINFO, "/app0/tls/root.pem");
+        client.Set(CURLOPT_CRLFILE, "/app0/tls/damaged.pem");
+        RequireResult(client.Perform(), CURLE_SSL_CRL_BADFILE);
+    }
+    Require(NotImplementedCalls_nid_no_patch() == reported);
+}
+
 }
 
 int main() {
+    const auto start = std::filesystem::current_path();
+    const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-curl-https");
+    WriteArchivedCredentials(root);
 #ifdef _WIN32
     WSADATA data;
     Require(WSAStartup(MAKEWORD(2, 2), &data) == 0);
@@ -546,9 +627,13 @@ int main() {
         TestSessionReuse(files);
         TestRejectedSessionIsNotReused(files);
         TestShutdown(files);
+        TestArchivedCredentials();
     }
     curl_global_cleanup_nid_postfix();
 #ifdef _WIN32
     WSACleanup();
 #endif
+    std::filesystem::current_path(start);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
 }
